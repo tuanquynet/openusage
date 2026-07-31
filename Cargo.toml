@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openusage-core",
+    "crates/openusage-local-api",
+]
+
+[workspace.package]
+version = "0.7.7"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"

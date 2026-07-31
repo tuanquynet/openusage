@@ -72,7 +72,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
             // A cached denial may be stale — the user can re-enable notifications in System Settings
             // at any time. Re-read the live status; if it's now authorized, refresh the cache and
             // proceed instead of skipping delivery until an app restart.
-            let status = await centerProvider().notificationSettings().authorizationStatus
+            let status = await Self.authorizationStatus(using: centerProvider)
             switch status {
             case .authorized, .provisional, .ephemeral:
                 authorized = true
@@ -109,10 +109,13 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// resolved (authorized/denied) state, and otherwise requests alert + sound permission.
     private func ensureAuthorization() -> Task<Bool, Never> {
         if let authorizationTask { return authorizationTask }
-        let center = centerProvider()
+        // The provider, not the center, is what crosses into the task: `UNUserNotificationCenter` is not
+        // `Sendable` in the macOS 15 SDK, so a captured instance would be a main-actor value sent to the
+        // center's own nonisolated methods. Calling the `@Sendable` provider inside each helper keeps the
+        // object on one context.
+        let provider = centerProvider
         let task = Task<Bool, Never> {
-            let settings = await center.notificationSettings()
-            switch settings.authorizationStatus {
+            switch await Self.authorizationStatus(using: provider) {
             case .authorized, .provisional, .ephemeral:
                 return true
             case .denied:
@@ -120,7 +123,7 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
                 return false
             case .notDetermined:
                 do {
-                    let granted = try await center.requestAuthorization(options: [.alert, .sound])
+                    let granted = try await Self.requestAuthorization(using: provider)
                     AppLog.info(.notifications, "authorization \(granted ? "granted" : "refused")")
                     return granted
                 } catch {
@@ -139,7 +142,42 @@ final class AppNotifications: NSObject, UNUserNotificationCenterDelegate {
     /// `.notDetermined` under tests.
     func authorizationStatus() async -> UNAuthorizationStatus {
         guard !Self.isRunningUnderTests else { return .notDetermined }
-        return await centerProvider().notificationSettings().authorizationStatus
+        return await Self.authorizationStatus(using: centerProvider)
+    }
+
+    /// The live authorization status, read without ever moving a `UNNotificationSettings` across an
+    /// isolation boundary.
+    ///
+    /// `await center.notificationSettings()` would hand the whole settings object back to this actor,
+    /// and `UNNotificationSettings` is not `Sendable` in the macOS 15 SDK (it is in the macOS 26 one),
+    /// so that call doesn't compile on a Swift 6.1 toolchain. The completion-handler form keeps the
+    /// object on the callback's own context and lifts out only `UNAuthorizationStatus`, which is a
+    /// `Sendable` enum — the same value every caller here actually wanted, on every SDK.
+    private static func authorizationStatus(
+        using provider: @escaping @Sendable () -> UNUserNotificationCenter
+    ) async -> UNAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            provider().getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+    }
+
+    /// Requests alert + sound permission. Same reasoning as `authorizationStatus(using:)`: the center is
+    /// created inside this nonisolated context rather than sent into it, and only the `Sendable` `Bool`
+    /// (or the thrown error) comes back out.
+    private static func requestAuthorization(
+        using provider: @escaping @Sendable () -> UNUserNotificationCenter
+    ) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            provider().requestAuthorization(options: [.alert, .sound]) { granted, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
     }
 
     // MARK: - UNUserNotificationCenterDelegate

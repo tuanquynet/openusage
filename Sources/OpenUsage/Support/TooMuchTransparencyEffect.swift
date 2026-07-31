@@ -149,10 +149,16 @@ private struct DrunkOverlays: View {
 
     @ViewBuilder
     private func glassLens() -> some View {
+        // Double-gated like `LiquidGlassFallbacks`: `#if compiler(>=6.2)` is "compiled against the
+        // macOS 26 SDK, where `glassEffect` exists", `#available` is "running on macOS 26".
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             Color.clear.glassEffect(.clear, in: Rectangle())
         } else {
             Rectangle().fill(.ultraThinMaterial)
         }
+        #else
+        Rectangle().fill(.ultraThinMaterial)
+        #endif
     }
 }

@@ -15,6 +15,7 @@ AGENTS.md is the source of truth for agent instructions in this repository. CLAU
 `main` is the active development line; it ships via `.github/workflows/release.yml` (Sparkle appcast on `gh-pages`). Cut releases with the release-swift skill.
 
 ### Guardrails (do not break)
+
 - Versions are `0.7.x` and up. Never reuse a `0.6.x` number — those are the original edition's released tags, now frozen on the `tauri-legacy` branch (final release `v0.6.28`).
 - **Never increase the version number on your own initiative — always ask for explicit approval first.** The version is a deliberate owner decision: propose the number and wait for explicit sign-off before tagging or cutting a release.
 - Beta releases use `-beta.N` tags and stay GitHub pre-releases on Sparkle's beta channel. Stable releases use plain tags and become GitHub "Latest".
@@ -40,6 +41,13 @@ Conventions for the per-provider modules under `Sources/OpenUsage/Providers/<Nam
   2. Always Visible vs. On Demand — above the fold vs. behind the per-provider caret (`DefaultLayout.expandedMetricIDs`). Note: a provider always keeps at least one Always Visible row — the dashboard promotes all metrics when every one is marked On Demand, so a fully On Demand provider isn't possible; leave one metric Always Visible for the caret to appear,
   3. pinned to the menu bar (`DefaultLayout.pinnedMetricIDs`),
   4. order (within a provider, the `widgetDescriptors` declaration order).
+
+## Toolchain
+
+- Builds with **Swift 6.1 or newer** (`swift-tools-version: 6.1`). Release builds still use a Swift 6.2 / macOS 26 SDK toolchain — that is what CI runs and what ships.
+- The macOS 26 APIs (Liquid Glass) are behind `#if compiler(>=6.2)` _and_ `#available(macOS 26, *)`, kept in `Support/LiquidGlassFallbacks.swift` and `Support/TooMuchTransparencyEffect.swift`. Compile-time gate = "built against the macOS 26 SDK", runtime gate = "running on macOS 26". Under a 6.1 toolchain only the pre-Tahoe branch is emitted; the app still builds, runs, and looks correct on macOS 15-era styling.
+- `KeyboardShortcuts` is pinned to `1.15.x` on purpose — see the comment in `Package.swift` (3.x needs tools 6.2; 1.16+ and all 2.x use `#Preview`, whose macro plugin ships only inside Xcode).
+- `swift test` needs **Xcode**, not just the Command Line Tools: the suites are XCTest-based and `XCTest` is not in the CLT toolchain. `swift build` and `script/build_and_run.sh` work with CLT alone.
 
 ## Running / Testing Changes
 

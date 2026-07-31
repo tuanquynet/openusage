@@ -18,6 +18,19 @@ import SwiftUI
 ///
 /// Keeping every `#available(macOS 26, *)` check in this one file means the views (`HeaderView`,
 /// `SettingsScreen`, `DashboardView`) stay free of inline availability branches.
+///
+/// Each wrapper carries *two* gates, which answer different questions:
+///
+/// * `#if compiler(>=6.2)` — "was this compiled against the macOS 26 SDK?". `#available` is a runtime
+///   check and still needs the API to be *declared*, so on the macOS 15 SDK (Swift 6.1 toolchains,
+///   including Command-Line-Tools-only installs) `glassEffect` / `safeAreaBar` /
+///   `scrollEdgeEffectStyle` don't exist as symbols and the file wouldn't compile at all. Under that
+///   compiler only the pre-Tahoe branch is emitted.
+/// * `#available(macOS 26, *)` — "are we *running* on macOS 26?", the normal back-deployment check,
+///   which is what a release build (6.2 + macOS 26 SDK) evaluates.
+///
+/// The pairing holds because Apple's toolchains ship the two together: Swift 6.2 comes with the macOS
+/// 26 SDK. A 6.2 compiler pointed at an older SDK is the one combination this cannot detect.
 extension View {
     /// Liquid Glass button style on macOS 26, the matching bordered style on macOS 15.
     ///
@@ -26,6 +39,7 @@ extension View {
     /// `@ViewBuilder` rather than a ternary (which would not type-check).
     @ViewBuilder
     func glassButtonStyle(prominent: Bool = false) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             if prominent {
                 buttonStyle(.glassProminent)
@@ -39,6 +53,13 @@ extension View {
                 buttonStyle(.bordered)
             }
         }
+        #else
+        if prominent {
+            buttonStyle(.borderedProminent)
+        } else {
+            buttonStyle(.bordered)
+        }
+        #endif
     }
 
     /// A single interactive Liquid Glass surface (in the given shape) drawn behind a *whole control* —
@@ -52,6 +73,7 @@ extension View {
     /// macOS 15 always gets the frosted material shape with a hairline border (no glass there).
     @ViewBuilder
     func interactiveGlass(in shape: some InsettableShape, reinforced: Bool = false) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             if reinforced {
                 background(.regularMaterial, in: shape)
@@ -64,6 +86,10 @@ extension View {
             background(.regularMaterial, in: shape)
                 .overlay { shape.strokeBorder(.separator, lineWidth: 0.5) }
         }
+        #else
+        background(.regularMaterial, in: shape)
+            .overlay { shape.strokeBorder(.separator, lineWidth: 0.5) }
+        #endif
     }
 
     /// Liquid Glass surface for a full chrome bar (the footer / top bar) on macOS 26+, a frosted
@@ -74,11 +100,15 @@ extension View {
     /// regresses, but it samples the *desktop* rather than the app's own content; see git history.)
     @ViewBuilder
     func barGlass() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             glassEffect(.regular, in: Rectangle())
         } else {
             background(.bar)
         }
+        #else
+        background(.bar)
+        #endif
     }
 
     /// Pins a bottom bar below scrolling content. On macOS 26 this uses `safeAreaBar`, which also
@@ -86,11 +116,15 @@ extension View {
     /// `safeAreaInset` (macOS 12+), which pins the bar identically but without the blur.
     @ViewBuilder
     func pinnedFooter<Footer: View>(spacing: CGFloat, @ViewBuilder content: () -> Footer) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             safeAreaBar(edge: .bottom, spacing: spacing, content: content)
         } else {
             safeAreaInset(edge: .bottom, spacing: spacing, content: content)
         }
+        #else
+        safeAreaInset(edge: .bottom, spacing: spacing, content: content)
+        #endif
     }
 
     /// Pins a bar above scrolling content (the Customize / Settings back nav bar). On macOS 26 this
@@ -98,22 +132,30 @@ extension View {
     /// macOS 15 it uses `safeAreaInset` (macOS 12+), which pins the bar identically but without the blur.
     @ViewBuilder
     func pinnedTopBar<Bar: View>(spacing: CGFloat, @ViewBuilder content: () -> Bar) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             safeAreaBar(edge: .top, spacing: spacing, content: content)
         } else {
             safeAreaInset(edge: .top, spacing: spacing, content: content)
         }
+        #else
+        safeAreaInset(edge: .top, spacing: spacing, content: content)
+        #endif
     }
 
     /// Applies the soft top scroll-edge effect on macOS 26. On macOS 15 there is no equivalent, so
     /// this is a no-op — the scroll view still scrolls and clips correctly, it just loses the blur.
     @ViewBuilder
     func softTopScrollEdge() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             scrollEdgeEffectStyle(.soft, for: .top)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 
     /// Applies the soft *bottom* scroll-edge effect on macOS 26 — the subtle blurred fade of content
@@ -123,10 +165,14 @@ extension View {
     /// footer still pins via `safeAreaInset`, content just scrolls flush to it.
     @ViewBuilder
     func softBottomScrollEdge() -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26, *) {
             scrollEdgeEffectStyle(.soft, for: .bottom)
         } else {
             self
         }
+        #else
+        self
+        #endif
     }
 }

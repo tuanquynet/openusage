@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.1
 import PackageDescription
 
 let package = Package(
@@ -12,7 +12,14 @@ let package = Package(
     ],
     dependencies: [
         // The de-facto standard recorder + global hotkey for Mac apps (System Settings-style field).
-        .package(url: "https://github.com/sindresorhus/KeyboardShortcuts", from: "3.0.1"),
+        // Held at 1.15.x for a Command-Line-Tools-only 6.1 toolchain, for two independent reasons:
+        // 3.0.0 raised its manifest to Swift tools 6.2 (which makes the whole package unresolvable on
+        // 6.1), and every version from 1.16.0 on has a `Recorder.swift` using `#Preview`, whose
+        // `PreviewsMacros` plugin ships only inside Xcode — not in the CLT toolchain — so those cannot
+        // compile at all without Xcode installed. The app uses only APIs 1.15.0 already has (`Name`,
+        // `onKeyUp`, `get/setShortcut`, `enable`/`disable`, `Shortcut(event:)`) and its own
+        // `ShortcutRecorderField` rather than the library's recorder, so nothing is given up.
+        .package(url: "https://github.com/sindresorhus/KeyboardShortcuts", "1.15.0" ..< "1.16.0"),
         // In-app auto-updates (appcast + EdDSA-signed downloads). 2.9.4 fixes the update window opening
         // behind other apps for menu-bar (dockless) apps (sparkle-project/Sparkle#2889).
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.4"),
