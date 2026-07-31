@@ -32,6 +32,14 @@ enum ProviderAccountID {
     static func isAccountCard(_ cardID: String) -> Bool {
         cardID.contains("@")
     }
+
+    /// The identity digest half of a card id: `claude@ab12cd34` → `ab12cd34`, `nil` for a bare id.
+    /// Used where a non-reversible stand-in for the account is needed in place of its email address
+    /// (`LocalUsageAPI.State.withoutEmailAddress`).
+    static func accountHash(of cardID: String) -> String? {
+        guard let separator = cardID.firstIndex(of: "@") else { return nil }
+        return String(cardID[cardID.index(after: separator)...]).nilIfEmpty
+    }
 }
 
 /// One place an account is signed in. "Default" is a badge on a source (`holdsDefaultSource`), never

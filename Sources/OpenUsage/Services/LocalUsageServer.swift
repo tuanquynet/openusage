@@ -10,11 +10,19 @@ final class LocalUsageServer {
     static let port: UInt16 = 6736
     private static let maxConcurrentConnections = 16
     private static let headLimit = 8192
+    /// How long a connection may hold its slot without completing a request head. Without this, a client
+    /// that opens TCP and never sends `\r\n\r\n` keeps its slot forever (the receive callback simply never
+    /// fires), so 16 such connections make the API answer `503` for the rest of the session. Generous
+    /// enough that a real client on loopback can never hit it.
+    private static let headTimeout: TimeInterval = 10
 
     private let state: @MainActor () -> LocalUsageAPI.State
     private let queue = DispatchQueue(label: "openusage.local-api")
     private var listener: NWListener?
     private var activeConnections = 0
+    /// Connections holding a slot, so `finish` can be made idempotent across the normal path and the
+    /// head timeout without either double-releasing.
+    private var pending: Set<ObjectIdentifier> = []
 
     init(state: @escaping @MainActor () -> LocalUsageAPI.State) {
         self.state = state
@@ -57,7 +65,16 @@ final class LocalUsageServer {
             return
         }
         activeConnections += 1
+        pending.insert(ObjectIdentifier(connection))
         receiveHead(connection, buffered: Data())
+
+        // Slot reclaim: a connection that never completes a head is closed rather than left holding its
+        // slot. Fires unconditionally and relies on `finish` being idempotent, so a request that
+        // completed normally just no-ops here.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.headTimeout))
+            self?.finish(connection, with: nil)
+        }
     }
 
     /// Reads until the end of the request head (`\r\n\r\n`). GET/OPTIONS bodies are irrelevant,
@@ -89,7 +106,37 @@ final class LocalUsageServer {
         let (method, path) = Self.parseRequestLine(head)
         // Path is secret-free (the loopback API serves only normalized usage); Debug-only.
         AppLog.debug(.localAPI, "\(method) \(path)")
-        return LocalUsageAPI.respond(method: method, path: path, state: state())
+        return LocalUsageAPI.respond(
+            method: method,
+            path: path,
+            origin: Self.header("Origin", in: head),
+            state: state()
+        )
+    }
+
+    /// The value of one request header, or `nil` when absent. Case-insensitive on the name (HTTP field
+    /// names are), first occurrence wins — a second `Origin` in the same request is a smuggling attempt,
+    /// not something to merge, and taking the first keeps the value the access check sees identical to
+    /// the one a conforming client sent.
+    nonisolated static func header(_ name: String, in head: String) -> String? {
+        let target = name.lowercased()
+        for line in head.split(separator: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == target else {
+                continue
+            }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // An allowed `Origin` is echoed into a response header, so a value carrying a control
+            // character must never get that far. Splitting on CRLF above already excludes `\r\n`, but a
+            // bare `\n` (or NUL) inside a line survives that split and would inject a header line. The
+            // allowlist would refuse such a value anyway; rejecting it here makes the parser safe on its
+            // own rather than by luck.
+            guard !value.isEmpty, !value.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+                return nil
+            }
+            return value
+        }
+        return nil
     }
 
     /// Parse the HTTP request line into `(method, path)`. Tolerates an empty/malformed head: a
@@ -107,7 +154,12 @@ final class LocalUsageServer {
         return (method, path)
     }
 
+    /// Idempotent: the first call for a connection releases its slot and answers, later ones (the head
+    /// timeout racing a completed request, or vice versa) do nothing. Before this was guarded, both
+    /// paths could decrement `activeConnections`, drifting it negative and eventually letting the
+    /// concurrency cap be exceeded.
     private func finish(_ connection: NWConnection, with response: LocalUsageAPI.Response?) {
+        guard pending.remove(ObjectIdentifier(connection)) != nil else { return }
         activeConnections -= 1
         if let response {
             Self.send(response, over: connection)
@@ -120,15 +172,23 @@ final class LocalUsageServer {
         let reason: String = switch response.status {
         case 200: "OK"
         case 204: "No Content"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
         case 503: "Service Unavailable"
         default: "OK"
         }
         var head = "HTTP/1.1 \(response.status) \(reason)\r\n"
-        head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type\r\n"
+        // CORS headers appear ONLY for an origin the policy allowed, echoing that exact origin — never
+        // `*`, which told every web page the user had open that it could read this body. A native client
+        // sends no `Origin` and needs no CORS header at all. `Vary: Origin` keeps any cache from serving
+        // one origin's allowed response to another origin.
+        if let allowedOrigin = response.allowedOrigin {
+            head += "Access-Control-Allow-Origin: \(allowedOrigin)\r\n"
+            head += "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+            head += "Access-Control-Allow-Headers: Content-Type\r\n"
+        }
+        head += "Vary: Origin\r\n"
         head += "Connection: close\r\n"
         if let body = response.body {
             head += "Content-Type: application/json\r\n"

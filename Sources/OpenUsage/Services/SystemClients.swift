@@ -189,15 +189,27 @@ struct SQLiteCLIAccessor: SQLiteAccessing {
         if readOnly { arguments.append("-readonly") }
         arguments += [
             "-cmd", ".timeout 1000",
-            expandHome(path),
-            sql
+            expandHome(path)
         ]
+        // The statement goes in on STDIN, never in `argv`: a write statement carries the credential
+        // value itself (Cursor's access token), and `argv` is readable by any same-uid process through
+        // `KERN_PROCARGS2` (`ps -o command=`) — which would leak the token past the keychain/db ACL that
+        // is supposed to gate it. `-batch` keeps sqlite3 non-interactive, and it exits at EOF.
         return try processRunner.run(
             executable: "/usr/bin/sqlite3",
             arguments: arguments,
             environment: [:],
+            standardInput: Data(Self.terminated(sql).utf8),
             timeout: 5
         )
+    }
+
+    /// As an argument, sqlite3 runs the statement whether or not it ends in `;`. Read from stdin it
+    /// buffers until a terminator and reports "incomplete SQL" at EOF, so the terminator is added here
+    /// rather than left to each call site (one existing query has none).
+    static func terminated(_ sql: String) -> String {
+        let trimmed = sql.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasSuffix(";") ? trimmed + "\n" : trimmed + ";\n"
     }
 
     private func databaseExists(_ path: String) throws -> Bool {
@@ -324,24 +336,60 @@ struct SecurityKeychainAccessor: KeychainAccessing {
         return value.isEmpty ? nil : value
     }
 
+    // Writes go through the Security framework IN-PROCESS, never `/usr/bin/security add-generic-password
+    // -w <secret>`. A subprocess argument is readable by every same-uid process via `KERN_PROCARGS2`
+    // (`ps -o command=`), so the argv form published the whole credential blob — access + refresh token —
+    // on each rotation, bypassing the keychain ACL that is supposed to gate those items. (This repo's own
+    // `LanguageServerDiscovery` scrapes another process's `--csrf_token` out of `ps`, so the read is not
+    // hypothetical.) Reads stay on the CLI: `find-generic-password -w` returns the secret on stdout and
+    // only the service/account names ride in argv.
+
     func writeGenericPassword(service: String, value: String) throws {
-        try writePassword(["add-generic-password", "-U", "-s", service, "-w", value])
+        // No account attribute, matching `security add-generic-password -s <service> -w` (which stores an
+        // empty account) so items written here keep matching the service-only reads above.
+        try writePassword(service: service, account: nil, value: value)
     }
 
     func writeGenericPasswordForCurrentUser(service: String, value: String) throws {
-        try writePassword(["add-generic-password", "-U", "-a", currentUserAccount(), "-s", service, "-w", value])
+        try writePassword(service: service, account: currentUserAccount(), value: value)
     }
 
-    private func writePassword(_ arguments: [String]) throws {
-        let result = try processRunner.run(
-            executable: "/usr/bin/security",
-            arguments: arguments,
-            environment: [:],
-            timeout: 5
+    /// Upsert a generic password: update the existing item when one matches, else add it. Mirrors the
+    /// `-U` flag the CLI form used.
+    private func writePassword(service: String, account: String?, value: String) throws {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+        ]
+        // `security` stores a bare `-s` item with an empty account, so query that explicitly rather than
+        // leaving the attribute unconstrained — an unconstrained query would match (and overwrite) an
+        // arbitrary account's item for the same service.
+        query[kSecAttrAccount as String] = account ?? ""
+
+        let secret = Data(value.utf8)
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: secret] as CFDictionary
         )
-        if !result.succeeded {
-            throw KeychainError.writeFailed(result.stderr)
+        if updateStatus == errSecSuccess { return }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainError.writeFailed(Self.message(for: updateStatus))
         }
+
+        var attributes = query
+        attributes[kSecValueData as String] = secret
+        // Match the CLI default (`kSecAttrAccessibleWhenUnlocked`) so an item we create behaves like the
+        // ones the provider CLIs create — available while the keychain is unlocked, not before first
+        // unlock, and never migrated to another device by a backup.
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw KeychainError.writeFailed(Self.message(for: addStatus))
+        }
+    }
+
+    private static func message(for status: OSStatus) -> String {
+        SecCopyErrorMessageString(status, nil) as String? ?? "Keychain write failed (OSStatus \(status))."
     }
 
     private func currentUserAccount() -> String {

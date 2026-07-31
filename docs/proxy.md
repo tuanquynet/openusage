@@ -31,6 +31,10 @@ Authenticated proxies put credentials in the URL:
 
 When the URL has no port, the scheme's default applies (socks5 → 1080, http → 80, https → 443).
 
+This file holds other file-only settings too — notably `localAPI.allowedOrigins`, which lets a browser
+integration read the [local HTTP API](local-http-api.md#allowing-a-browser-origin). Unrelated keys are
+ignored by each reader, so one file can carry both.
+
 ## Behavior
 
 - The config is read once at launch — **restart OpenUsage after changing the file**.

@@ -176,13 +176,37 @@ In both response shapes, `displayName` is the card's current name — if you ren
 { "error": "provider_not_found" }
 ```
 
-Codes: `provider_not_found`, `not_found`, `method_not_allowed`, `server_busy`.
+Codes: `provider_not_found`, `not_found`, `method_not_allowed`, `origin_not_allowed`, `server_busy`.
 
 ## CORS and privacy
 
-All responses include permissive CORS headers (`Access-Control-Allow-Origin: *`, methods `GET, OPTIONS`). `OPTIONS` requests return **204** for preflight.
+The server only listens on the loopback interface (`127.0.0.1`), so it is not reachable from other machines on your network. A listener is not a boundary for a browser, though: a web page open in your browser can also reach `127.0.0.1`, and whether it may _read_ the reply is decided by CORS. So access depends on the request's `Origin` header:
 
-The server only listens on the loopback interface (`127.0.0.1`), so it is not reachable from other machines on your network. Because the CORS header is permissive, though, a web page open in your browser can read your usage snapshots from this API while the app is running. The data exposed is the same usage numbers shown in the menu bar — no credentials or tokens are ever served. This matches the original app's behavior so existing integrations keep working.
+| Request                                                           | Result                                                                                   |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| No `Origin` header — the `openusage` CLI, `curl`, another Mac app | Served. No CORS headers are sent (none are needed).                                      |
+| An `Origin` you allowlisted                                       | Served, with `Access-Control-Allow-Origin` echoing that one origin, plus `Vary: Origin`. |
+| Any other `Origin` — an arbitrary web page                        | **403** `{"error":"origin_not_allowed"}`, with no CORS headers and no data.              |
+
+Browsers always send `Origin` on a cross-origin fetch, so "no `Origin`" cannot be a web page, and native integrations are unaffected. `OPTIONS` preflight returns **204** for an allowlisted origin and **403** otherwise.
+
+**Earlier versions sent `Access-Control-Allow-Origin: *` on every response**, which told any site you happened to have open that it could read your usage snapshots: which AI coding tools you have installed, your plan tiers, per-window utilization, daily and 30-day spend, and — for extra account cards — a card title derived from that login's email address and organization. Credentials and tokens were never served and still never are, but the rest is yours, so the wildcard is gone.
+
+Relatedly, `displayName` on this API never contains an email address. An extra account card's default title is derived from the login's `email (Organization)` label; over the API the address is replaced with the card's short account hash (`Claude — ab12cd34`), which you already have as part of the card id. The dashboard and menu bar still show the full label, and a card you renamed yourself is passed through untouched.
+
+### Allowing a browser origin
+
+If you have a genuine browser integration (a local dashboard, a userscript), allowlist its origin in the same `~/.openusage/config.json` the [proxy](proxy.md) uses:
+
+```json
+{
+  "localAPI": {
+    "allowedOrigins": ["http://localhost:3000"]
+  }
+}
+```
+
+Origins are compared whole after case-folding and dropping a trailing slash, so the scheme, host, **and port** must all match — `https://example.com` never allows `https://example.com.evil.net`. `Origin: null` (a sandboxed iframe or a `file://` page) is never allowed. Read once at startup: restart the app after editing the file.
 
 ## Caching behavior
 

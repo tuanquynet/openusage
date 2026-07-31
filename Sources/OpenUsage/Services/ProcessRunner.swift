@@ -16,13 +16,64 @@ protocol ProcessRunning: Sendable {
         environment: [String: String],
         timeout: TimeInterval
     ) throws -> ProcessResult
-}
 
-struct SystemProcessRunner: ProcessRunning {
+    /// Same as `run`, with `standardInput` written to the child's stdin (which is then closed, so a
+    /// reader like `sqlite3 -batch` sees EOF and exits). This is the ONLY safe way to hand a secret to
+    /// a subprocess: `argv` is readable by every same-uid process via `KERN_PROCARGS2` (`ps`), so a
+    /// token spliced into an argument leaks for the lifetime of the spawn.
     func run(
         executable: String,
         arguments: [String],
         environment: [String: String],
+        standardInput: Data?,
+        timeout: TimeInterval
+    ) throws -> ProcessResult
+}
+
+extension ProcessRunning {
+    /// Default for test doubles that don't model stdin: ignore it and answer the argument-only call.
+    /// Production goes through `SystemProcessRunner`, which implements both for real.
+    func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        standardInput: Data?,
+        timeout: TimeInterval
+    ) throws -> ProcessResult {
+        try run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+    }
+}
+
+struct SystemProcessRunner: ProcessRunning {
+    /// Writing to a pipe whose reader already exited raises `SIGPIPE`, whose default disposition kills
+    /// the process — so a child that exits early (bad SQL, timeout kill) would take the menu-bar app
+    /// down with it. Ignored once, lazily, the first time a stdin write is actually needed; the write
+    /// then fails with `EPIPE` and is handled as an error instead of a signal.
+    private static let sigpipeIgnored: Bool = {
+        signal(SIGPIPE, SIG_IGN)
+        return true
+    }()
+
+    func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        timeout: TimeInterval
+    ) throws -> ProcessResult {
+        try run(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            standardInput: nil,
+            timeout: timeout
+        )
+    }
+
+    func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        standardInput: Data?,
         timeout: TimeInterval
     ) throws -> ProcessResult {
         let process = Process()
@@ -45,6 +96,10 @@ struct SystemProcessRunner: ProcessRunning {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
+        let stdinPipe = standardInput.map { _ in Pipe() }
+        if let stdinPipe {
+            process.standardInput = stdinPipe
+        }
 
         // Drain both pipes on background queues, started BEFORE the child runs. A child that writes
         // more than the OS pipe buffer (~64KB) would otherwise block on write, never exit, and trip the
@@ -62,6 +117,20 @@ struct SystemProcessRunner: ProcessRunning {
         process.terminationHandler = { _ in exited.leave() }
 
         try process.run()
+
+        // Feed stdin on a background queue for the same reason the output pipes are drained on one: an
+        // input larger than the pipe buffer would block this thread until the child reads it, while the
+        // child may be blocked writing output nobody is reading yet. Closing the write end signals EOF.
+        if let stdinPipe, let standardInput {
+            _ = Self.sigpipeIgnored
+            let box = FileHandleBox(stdinPipe.fileHandleForWriting)
+            DispatchQueue.global(qos: .utility).async {
+                // A child that exits before reading everything (bad SQL, killed on timeout) leaves this
+                // write to fail with EPIPE; `try?` keeps that from raising an ObjC exception here.
+                try? box.handle.write(contentsOf: standardInput)
+                try? box.handle.close()
+            }
+        }
 
         if exited.wait(timeout: .now() + timeout) == .timedOut {
             terminateProcessTree(rootPID: process.processIdentifier)

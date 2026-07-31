@@ -33,28 +33,80 @@ enum LocalUsageAPI {
         /// (from the account registry, so renames show). Applied where the state is captured — the
         /// snapshots themselves always store the derived name, so a rename never persists into the
         /// cache or iCloud. Cards without an entry keep their baked name.
+        ///
+        /// Email addresses are stripped on the way out (see `withoutEmailAddress`): an extra account
+        /// card's derived title is built from the login's `email (Organization)` label, so the raw
+        /// title would publish the user's address to every reader of this machine-facing surface. The
+        /// dashboard and menu bar render the account store directly and still show the full address.
         func resolvingDisplayNames(_ titles: [String: String]) -> State {
             guard !titles.isEmpty else { return self }
             var state = self
             state.snapshots = snapshots.mapValues { snapshot in
                 guard let title = titles[snapshot.providerID] else { return snapshot }
                 var snapshot = snapshot
-                snapshot.displayName = title
+                snapshot.displayName = Self.withoutEmailAddress(title, cardID: snapshot.providerID)
                 return snapshot
             }
             return state
+        }
+
+        /// `title` with any email address replaced by the card's own short account hash — which the
+        /// reader already has, since it is part of the card id this snapshot is keyed by. A title with
+        /// no address (the stock family name, an organization, or a user's rename) is returned
+        /// unchanged, so the common case still reads exactly as it does in the app.
+        static func withoutEmailAddress(_ title: String, cardID: String) -> String {
+            let replacement = ProviderAccountID.accountHash(of: cardID) ?? "account"
+            let masked = title
+                .split(separator: " ", omittingEmptySubsequences: false)
+                .map { token -> String in
+                    // An address is recognized the same minimal way the labels are built: a bare
+                    // `local@domain` token. Trailing punctuation from the "email (Org)" format is kept.
+                    let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "(),;<>"))
+                    guard trimmed.contains("@"),
+                          !trimmed.hasPrefix("@"),
+                          !trimmed.hasSuffix("@"),
+                          trimmed.split(separator: "@").count == 2,
+                          trimmed.split(separator: "@").last?.contains(".") == true
+                    else {
+                        return String(token)
+                    }
+                    return String(token).replacingOccurrences(of: trimmed, with: replacement)
+                }
+                .joined(separator: " ")
+            return masked
         }
     }
 
     struct Response: Equatable, Sendable {
         var status: Int
         var body: Data?
+        /// The single origin to echo in `Access-Control-Allow-Origin`, or `nil` to emit no CORS headers
+        /// at all (a native client, or a refused browser origin). Never `*` — see `LocalAPIAccessPolicy`.
+        var allowedOrigin: String?
     }
 
-    static func respond(method: String, path: String, state: State) -> Response {
-        // Preflight support: OPTIONS anywhere is 204 + the CORS headers the server always sends.
+    static func respond(
+        method: String,
+        path: String,
+        origin: String? = nil,
+        policy: LocalAPIAccessPolicy = .current,
+        state: State
+    ) -> Response {
+        // Access is decided before routing, so a refused browser origin can't reach a handler at all.
+        let allowedOrigin: String?
+        switch policy.decide(origin: origin) {
+        case .allowedWithoutCORS:
+            allowedOrigin = nil
+        case .allowed(let origin):
+            allowedOrigin = origin
+        case .denied:
+            AppLog.debug(.localAPI, "refused cross-origin request")
+            return error(403, "origin_not_allowed", nil)
+        }
+
+        // Preflight support: OPTIONS anywhere is 204 + the CORS headers for an allowed origin.
         if method == "OPTIONS" {
-            return Response(status: 204, body: nil)
+            return Response(status: 204, body: nil, allowedOrigin: allowedOrigin)
         }
 
         let segments = path.split(separator: "?", maxSplits: 1)[0]
@@ -63,49 +115,65 @@ enum LocalUsageAPI {
 
         switch (segments.count, segments.first, segments.dropFirst().first) {
         case (2, "v1", "limits"):
-            guard method == "GET" else { return error(405, "method_not_allowed") }
+            guard method == "GET" else { return error(405, "method_not_allowed", allowedOrigin) }
             return Response(
                 status: 200,
-                body: LocalLimitsAPI.encode(providerIDs: state.enabledOrderedIDs, state: state)
+                body: LocalLimitsAPI.encode(providerIDs: state.enabledOrderedIDs, state: state),
+                allowedOrigin: allowedOrigin
             )
 
         case (3, "v1", "limits"):
-            guard method == "GET" else { return error(405, "method_not_allowed") }
+            guard method == "GET" else { return error(405, "method_not_allowed", allowedOrigin) }
             // The token names cards by plain string matching (see `matchingCardIDs`). The envelope is
             // already keyed by card id, so one card and a whole family serialize identically; a
             // matched card with no data yet simply has no entry. Only a token naming nothing is 404.
             let providerIDs = state.matchingCardIDs(for: segments[2])
-            guard !providerIDs.isEmpty else { return error(404, "provider_not_found") }
+            guard !providerIDs.isEmpty else { return error(404, "provider_not_found", allowedOrigin) }
             return Response(
                 status: 200,
-                body: LocalLimitsAPI.encode(providerIDs: providerIDs, state: state)
+                body: LocalLimitsAPI.encode(providerIDs: providerIDs, state: state),
+                allowedOrigin: allowedOrigin
             )
 
         case (2, "v1", "usage"):
-            guard method == "GET" else { return error(405, "method_not_allowed") }
+            guard method == "GET" else { return error(405, "method_not_allowed", allowedOrigin) }
             let snapshots = state.enabledOrderedIDs.compactMap { state.snapshots[$0] }
-            return Response(status: 200, body: encode(snapshots.map(WireSnapshot.init)))
+            return Response(
+                status: 200,
+                body: encode(snapshots.map(WireSnapshot.init)),
+                allowedOrigin: allowedOrigin
+            )
 
         case (3, "v1", "usage"):
-            guard method == "GET" else { return error(405, "method_not_allowed") }
+            guard method == "GET" else { return error(405, "method_not_allowed", allowedOrigin) }
             // Same matching as `/v1/limits/:token`, same always-an-array shape as the collection
             // route: every matched card with a snapshot, `[]` when the matches have no data yet.
             // (Breaking change from the original single-object shape, made before multi-account
             // ships so the shape never has to fork on how many cards a token names.)
             let providerIDs = state.matchingCardIDs(for: segments[2])
-            guard !providerIDs.isEmpty else { return error(404, "provider_not_found") }
+            guard !providerIDs.isEmpty else { return error(404, "provider_not_found", allowedOrigin) }
             let snapshots = providerIDs.compactMap { state.snapshots[$0] }
-            return Response(status: 200, body: encode(snapshots.map(WireSnapshot.init)))
+            return Response(
+                status: 200,
+                body: encode(snapshots.map(WireSnapshot.init)),
+                allowedOrigin: allowedOrigin
+            )
 
         default:
-            return error(404, "not_found")
+            return error(404, "not_found", allowedOrigin)
         }
     }
 
-    static let busy = error(503, "server_busy")
+    /// Sent before any request line is parsed, so there is no `Origin` to echo — and nothing to leak
+    /// either, since the body is a fixed error code.
+    static let busy = error(503, "server_busy", nil)
 
-    private static func error(_ status: Int, _ code: String) -> Response {
-        Response(status: status, body: Data(#"{"error":"\#(code)"}"#.utf8))
+    private static func error(_ status: Int, _ code: String, _ allowedOrigin: String?) -> Response {
+        Response(
+            status: status,
+            body: Data(#"{"error":"\#(code)"}"#.utf8),
+            allowedOrigin: allowedOrigin
+        )
     }
 
     private static func encode(_ value: some Encodable) -> Data {
