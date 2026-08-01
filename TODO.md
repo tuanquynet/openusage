@@ -1,0 +1,1 @@
+- the current implementation cause issue: Show system popup `security want to access Claude Code credentials` continuously
